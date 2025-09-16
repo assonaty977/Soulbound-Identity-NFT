@@ -10,6 +10,9 @@
 (define-constant err-unauthorized (err u106))
 (define-constant err-already-verified (err u107))
 (define-constant err-not-verified (err u108))
+(define-constant err-cannot-endorse-self (err u109))
+(define-constant err-endorsement-not-found (err u110))
+(define-constant err-already-endorsed (err u111))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-uri (string-ascii 256) "")
@@ -42,6 +45,21 @@
 })
 
 (define-data-var verification-request-nonce uint u1)
+
+(define-map endorsements { endorser: principal, endorsee: principal } {
+    message: (string-ascii 256),
+    strength: uint,
+    endorsed-at: uint,
+    endorser-verification-level: uint
+})
+
+(define-map endorsement-counts principal {
+    given: uint,
+    received: uint,
+    reputation-score: uint
+})
+
+(define-data-var endorsement-weight-multiplier uint u10)
 
 (define-read-only (get-owner (token-id uint))
     (ok (nft-get-owner? soulbound-identity token-id))
@@ -102,6 +120,41 @@
                 (ok false)
             )
         (ok false)
+    )
+)
+
+(define-read-only (get-endorsement (endorser principal) (endorsee principal))
+    (match (map-get? endorsements { endorser: endorser, endorsee: endorsee })
+        endorsement (ok (some endorsement))
+        (ok none)
+    )
+)
+
+(define-read-only (get-endorsement-counts (user principal))
+    (match (map-get? endorsement-counts user)
+        counts (ok (some counts))
+        (ok (some { given: u0, received: u0, reputation-score: u0 }))
+    )
+)
+
+(define-read-only (calculate-reputation-score (user principal))
+    (let
+        (
+            (user-credentials (map-get? identity-credentials user))
+            (endorsement-data (default-to { given: u0, received: u0, reputation-score: u0 } (map-get? endorsement-counts user)))
+        )
+        (match user-credentials
+            credentials
+                (let
+                    (
+                        (base-score (* (get verification-level credentials) u20))
+                        (endorsement-score (* (get received endorsement-data) (var-get endorsement-weight-multiplier)))
+                        (verified-bonus (if (match (map-get? token-metadata (get token-id credentials)) metadata (get verified metadata) false) u50 u0))
+                    )
+                    (ok (+ base-score (+ endorsement-score verified-bonus)))
+                )
+            (ok u0)
+        )
     )
 )
 
@@ -406,6 +459,113 @@
         (map-delete identity-credentials token-owner)
         
         (ok true)
+    )
+)
+
+(define-public (endorse-identity 
+    (endorsee principal) 
+    (message (string-ascii 256)) 
+    (strength uint)
+)
+    (let
+        (
+            (endorser-credentials (unwrap! (map-get? identity-credentials tx-sender) err-token-not-found))
+            (endorsee-credentials (unwrap! (map-get? identity-credentials endorsee) err-token-not-found))
+            (endorsement-key { endorser: tx-sender, endorsee: endorsee })
+            (current-endorser-counts (default-to { given: u0, received: u0, reputation-score: u0 } (map-get? endorsement-counts tx-sender)))
+            (current-endorsee-counts (default-to { given: u0, received: u0, reputation-score: u0 } (map-get? endorsement-counts endorsee)))
+        )
+        (asserts! (not (is-eq tx-sender endorsee)) err-cannot-endorse-self)
+        (asserts! (is-none (map-get? endorsements endorsement-key)) err-already-endorsed)
+        (asserts! (<= strength u5) err-invalid-metadata)
+        (asserts! (> strength u0) err-invalid-metadata)
+        
+        (map-set endorsements endorsement-key {
+            message: message,
+            strength: strength,
+            endorsed-at: stacks-block-height,
+            endorser-verification-level: (get verification-level endorser-credentials)
+        })
+        
+        (map-set endorsement-counts tx-sender (merge current-endorser-counts { 
+            given: (+ (get given current-endorser-counts) u1) 
+        }))
+        
+        (map-set endorsement-counts endorsee (merge current-endorsee-counts { 
+            received: (+ (get received current-endorsee-counts) u1),
+            reputation-score: (+ (get reputation-score current-endorsee-counts) 
+                (* strength (get verification-level endorser-credentials)))
+        }))
+        
+        (ok true)
+    )
+)
+
+(define-public (revoke-endorsement (endorsee principal))
+    (let
+        (
+            (endorsement-key { endorser: tx-sender, endorsee: endorsee })
+            (existing-endorsement (unwrap! (map-get? endorsements endorsement-key) err-endorsement-not-found))
+            (current-endorser-counts (unwrap! (map-get? endorsement-counts tx-sender) err-token-not-found))
+            (current-endorsee-counts (unwrap! (map-get? endorsement-counts endorsee) err-token-not-found))
+        )
+        (map-delete endorsements endorsement-key)
+        
+        (map-set endorsement-counts tx-sender (merge current-endorser-counts { 
+            given: (if (> (get given current-endorser-counts) u0) 
+                    (- (get given current-endorser-counts) u1) 
+                    u0) 
+        }))
+        
+        (map-set endorsement-counts endorsee (merge current-endorsee-counts { 
+            received: (if (> (get received current-endorsee-counts) u0) 
+                     (- (get received current-endorsee-counts) u1) 
+                     u0),
+            reputation-score: (if (>= (get reputation-score current-endorsee-counts) 
+                                   (* (get strength existing-endorsement) (get endorser-verification-level existing-endorsement)))
+                                (- (get reputation-score current-endorsee-counts) 
+                                   (* (get strength existing-endorsement) (get endorser-verification-level existing-endorsement)))
+                                u0)
+        }))
+        
+        (ok true)
+    )
+)
+
+(define-public (update-endorsement-weight (new-weight uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-weight u0) err-invalid-metadata)
+        (var-set endorsement-weight-multiplier new-weight)
+        (ok true)
+    )
+)
+
+(define-read-only (has-endorsement (endorser principal) (endorsee principal))
+    (is-some (map-get? endorsements { endorser: endorser, endorsee: endorsee }))
+)
+
+(define-read-only (get-total-endorsements-received (user principal))
+    (let
+        (
+            (counts (map-get? endorsement-counts user))
+        )
+        (match counts
+            data (get received data)
+            u0
+        )
+    )
+)
+
+(define-read-only (get-total-endorsements-given (user principal))
+    (let
+        (
+            (counts (map-get? endorsement-counts user))
+        )
+        (match counts
+            data (get given data)
+            u0
+        )
     )
 )
 
