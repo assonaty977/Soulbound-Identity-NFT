@@ -13,6 +13,9 @@
 (define-constant err-cannot-endorse-self (err u109))
 (define-constant err-endorsement-not-found (err u110))
 (define-constant err-already-endorsed (err u111))
+(define-constant err-attestation-not-found (err u112))
+(define-constant err-attestation-exists (err u113))
+(define-constant err-invalid-attester (err u114))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-uri (string-ascii 256) "")
@@ -60,6 +63,15 @@
 })
 
 (define-data-var endorsement-weight-multiplier uint u10)
+
+(define-map authorized-attesters principal bool)
+
+(define-map attribute-attestations { subject: principal, attribute: (string-ascii 64), attester: principal } {
+    value: (string-ascii 256),
+    strength: uint,
+    attested-at: uint,
+    expires-at: uint
+})
 
 (define-read-only (get-owner (token-id uint))
     (ok (nft-get-owner? soulbound-identity token-id))
@@ -569,4 +581,88 @@
     )
 )
 
+(define-read-only (is-authorized-attester (attester principal))
+    (default-to false (map-get? authorized-attesters attester))
+)
+
+(define-read-only (get-attribute-attestation (subject principal) (attribute (string-ascii 64)) (attester principal))
+    (match (map-get? attribute-attestations { subject: subject, attribute: attribute, attester: attester })
+        attestation (ok (some attestation))
+        (ok none)
+    )
+)
+
+(define-read-only (has-valid-attribute (subject principal) (attribute (string-ascii 64)) (attester principal))
+    (match (map-get? attribute-attestations { subject: subject, attribute: attribute, attester: attester })
+        attestation
+            (if (< stacks-block-height (get expires-at attestation))
+                true
+                false
+            )
+        false
+    )
+)
+
+(define-public (add-authorized-attester (attester principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set authorized-attesters attester true)
+        (ok true)
+    )
+)
+
+(define-public (remove-authorized-attester (attester principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-delete authorized-attesters attester)
+        (ok true)
+    )
+)
+
+(define-public (attest-attribute
+    (subject principal)
+    (attribute (string-ascii 64))
+    (value (string-ascii 256))
+    (strength uint)
+    (duration uint)
+)
+    (let
+        (
+            (attestation-key { subject: subject, attribute: attribute, attester: tx-sender })
+            (expiration (+ stacks-block-height duration))
+        )
+        (asserts! (is-authorized-attester tx-sender) err-invalid-attester)
+        (asserts! (is-none (map-get? identity-credentials subject)) err-token-not-found)
+        (asserts! (is-none (map-get? attribute-attestations attestation-key)) err-attestation-exists)
+        (asserts! (> strength u0) err-invalid-metadata)
+        (asserts! (<= strength u5) err-invalid-metadata)
+        (asserts! (> duration u0) err-invalid-metadata)
+
+        (map-set attribute-attestations attestation-key {
+            value: value,
+            strength: strength,
+            attested-at: stacks-block-height,
+            expires-at: expiration
+        })
+
+        (ok true)
+    )
+)
+
+(define-public (revoke-attribute-attestation
+    (subject principal)
+    (attribute (string-ascii 64))
+)
+    (let
+        (
+            (attestation-key { subject: subject, attribute: attribute, attester: tx-sender })
+        )
+        (asserts! (is-some (map-get? attribute-attestations attestation-key)) err-attestation-not-found)
+
+        (map-delete attribute-attestations attestation-key)
+        (ok true)
+    )
+)
+
 (map-set authorized-issuers contract-owner true)
+(map-set authorized-attesters contract-owner true)
