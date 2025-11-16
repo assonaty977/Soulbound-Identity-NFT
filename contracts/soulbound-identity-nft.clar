@@ -16,6 +16,7 @@
 (define-constant err-attestation-not-found (err u112))
 (define-constant err-attestation-exists (err u113))
 (define-constant err-invalid-attester (err u114))
+(define-constant err-metadata-frozen (err u115))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-uri (string-ascii 256) "")
@@ -26,6 +27,7 @@
     image: (string-ascii 256),
     attributes: (string-ascii 512),
     verified: bool,
+    frozen: bool,
     issued-at: uint,
     issuer: principal
 })
@@ -219,6 +221,7 @@
             image: image,
             attributes: attributes,
             verified: false,
+            frozen: false,
             issued-at: stacks-block-height,
             issuer: tx-sender
         })
@@ -319,12 +322,26 @@
             (current-metadata (unwrap! (map-get? token-metadata token-id) err-token-not-found))
         )
         (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+        (asserts! (not (get frozen current-metadata)) err-metadata-frozen)
         
         (map-set token-metadata token-id (merge current-metadata {
             image: new-image,
             attributes: new-attributes
         }))
         
+        (ok true)
+    )
+)
+
+(define-public (freeze-metadata (token-id uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? soulbound-identity token-id) err-token-not-found))
+            (current-metadata (unwrap! (map-get? token-metadata token-id) err-token-not-found))
+        )
+        (asserts! (or (is-eq tx-sender token-owner) (is-eq tx-sender contract-owner) (is-authorized-issuer tx-sender)) err-unauthorized)
+        (asserts! (not (get frozen current-metadata)) err-metadata-frozen)
+        (map-set token-metadata token-id (merge current-metadata { frozen: true }))
         (ok true)
     )
 )
