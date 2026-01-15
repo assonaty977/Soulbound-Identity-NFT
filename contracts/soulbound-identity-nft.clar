@@ -683,3 +683,37 @@
 
 (map-set authorized-issuers contract-owner true)
 (map-set authorized-attesters contract-owner true)
+
+(define-constant err-alias-unavailable (err u116))
+(define-constant err-alias-length-invalid (err u117))
+
+(define-map aliases (string-ascii 48) principal)
+(define-map owner-aliases principal (string-ascii 48))
+
+(define-read-only (get-alias-by-owner (owner principal))
+    (ok (map-get? owner-aliases owner))
+)
+
+(define-read-only (get-owner-by-alias (alias (string-ascii 48)))
+    (ok (map-get? aliases alias))
+)
+
+(define-public (register-alias (alias (string-ascii 48)))
+    (let
+        (
+            (current-owner-alias (map-get? owner-aliases tx-sender))
+        )
+        (asserts! (is-some (map-get? identity-credentials tx-sender)) err-token-not-found)
+        (asserts! (>= (len alias) u3) err-alias-length-invalid)
+        (asserts! (is-none (map-get? aliases alias)) err-alias-unavailable)
+
+        (match current-owner-alias
+            old-alias (map-delete aliases old-alias)
+            true
+        )
+
+        (map-set aliases alias tx-sender)
+        (map-set owner-aliases tx-sender alias)
+        (ok true)
+    )
+)
