@@ -17,6 +17,7 @@
 (define-constant err-attestation-exists (err u113))
 (define-constant err-invalid-attester (err u114))
 (define-constant err-metadata-frozen (err u115))
+(define-constant err-token-expired (err u118))
 
 (define-data-var token-id-nonce uint u1)
 (define-data-var contract-uri (string-ascii 256) "")
@@ -110,7 +111,14 @@
 
 (define-read-only (is-token-verified (token-id uint))
     (match (map-get? token-metadata token-id)
-        metadata (ok (get verified metadata))
+        metadata 
+        (let 
+            (
+                (verified (get verified metadata))
+                (expiry (default-to u0 (map-get? identity-validity token-id)))
+            )
+            (ok (and verified (or (is-eq expiry u0) (< stacks-block-height expiry))))
+        )
         (ok false)
     )
 )
@@ -689,6 +697,7 @@
 
 (define-map aliases (string-ascii 48) principal)
 (define-map owner-aliases principal (string-ascii 48))
+(define-map identity-validity uint uint)
 
 (define-read-only (get-alias-by-owner (owner principal))
     (ok (map-get? owner-aliases owner))
@@ -716,4 +725,19 @@
         (map-set owner-aliases tx-sender alias)
         (ok true)
     )
+)
+
+(define-public (set-identity-validity (token-id uint) (duration uint))
+    (let
+        (
+            (token-owner (unwrap! (nft-get-owner? soulbound-identity token-id) err-token-not-found))
+        )
+        (asserts! (or (is-eq tx-sender contract-owner) (is-authorized-issuer tx-sender)) err-unauthorized)
+        (map-set identity-validity token-id (+ stacks-block-height duration))
+        (ok true)
+    )
+)
+
+(define-read-only (get-identity-validity (token-id uint))
+    (ok (default-to u0 (map-get? identity-validity token-id)))
 )
